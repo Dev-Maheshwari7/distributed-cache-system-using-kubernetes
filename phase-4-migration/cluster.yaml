@@ -1,0 +1,371 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dcsk8-phase4
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: dcsk8-phase4
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: router
+  namespace: dcsk8-phase4
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus-pods
+  namespace: dcsk8-phase4
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: watch-cache-endpoints
+  namespace: dcsk8-phase4
+rules:
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - list
+  - watch
+- apiGroups: [cache.dcsk8.io]
+  resources: [cacheclusters]
+  resourceNames: [cache]
+  verbs: [get]
+- apiGroups: [cache.dcsk8.io]
+  resources: [cacheclusters/status]
+  resourceNames: [cache]
+  verbs: [patch]
+- apiGroups: [apps]
+  resources: [statefulsets/scale]
+  resourceNames: [cache]
+  verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-pods
+  namespace: dcsk8-phase4
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prometheus-pods
+subjects:
+- kind: ServiceAccount
+  name: prometheus
+  namespace: dcsk8-phase4
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: router-watch-cache-endpoints
+  namespace: dcsk8-phase4
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: watch-cache-endpoints
+subjects:
+- kind: ServiceAccount
+  name: router
+  namespace: dcsk8-phase4
+---
+apiVersion: v1
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      scrape_timeout: 5s
+    scrape_configs:
+      - job_name: cache
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              own_namespace: true
+            selectors:
+              - role: pod
+                label: app in (cache-node,cache-router)
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_phase]
+            regex: http;Running
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_label_app]
+            target_label: job
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+kind: ConfigMap
+metadata:
+  name: prometheus
+  namespace: dcsk8-phase4
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cache-headless
+  namespace: dcsk8-phase4
+spec:
+  clusterIP: None
+  ports:
+  - name: http
+    port: 8000
+    targetPort: http
+  selector:
+    app: cache-node
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: dcsk8-phase4
+spec:
+  ports:
+  - name: http
+    port: 9090
+  selector:
+    app: prometheus
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: router
+  namespace: dcsk8-phase4
+spec:
+  ports:
+  - name: http
+    port: 8000
+    targetPort: http
+  selector:
+    app: cache-router
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cache-placement
+  namespace: dcsk8-phase4
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 128Mi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: prometheus-data
+  namespace: dcsk8-phase4
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: dcsk8-phase4
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+      - args:
+        - --config.file=/etc/prometheus/prometheus.yml
+        - --storage.tsdb.path=/prometheus
+        - --storage.tsdb.retention.time=7d
+        - --storage.tsdb.retention.size=4GB
+        image: prom/prometheus:v3.16.0
+        name: prometheus
+        ports:
+        - containerPort: 9090
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: http
+        resources:
+          limits:
+            memory: 512Mi
+          requests:
+            cpu: 100m
+            memory: 128Mi
+        volumeMounts:
+        - mountPath: /etc/prometheus
+          name: config
+          readOnly: true
+        - mountPath: /prometheus
+          name: data
+      securityContext:
+        fsGroup: 65534
+      serviceAccountName: prometheus
+      volumes:
+      - configMap:
+          name: prometheus
+        name: config
+      - name: data
+        persistentVolumeClaim:
+          claimName: prometheus-data
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: router
+  namespace: dcsk8-phase4
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cache-router
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: cache-router
+    spec:
+      containers:
+      - env:
+        - name: CACHE_PLACEMENT_DB
+          value: /placement/state.db
+        - name: CACHE_TRANSFER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              key: token
+              name: cache-transfer
+        - name: CACHE_DISCOVERY_SERVICE
+          value: cache-headless
+        image: dcsk8-router:hpa-v2
+        imagePullPolicy: Never
+        name: router
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /health/ready
+            port: http
+          periodSeconds: 2
+        volumeMounts:
+        - mountPath: /placement
+          name: placement
+      - name: controller
+        image: dcsk8-router:hpa-v2
+        imagePullPolicy: Never
+        command: ["python", "controller.py"]
+        resources:
+          requests: {cpu: 20m, memory: 64Mi}
+          limits: {memory: 192Mi}
+      securityContext:
+        fsGroup: 10001
+      serviceAccountName: router
+      volumes:
+      - name: placement
+        persistentVolumeClaim:
+          claimName: cache-placement
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cache
+  namespace: dcsk8-phase4
+spec:
+  # The controller owns spec.replicas via the scale subresource.
+  selector:
+    matchLabels:
+      app: cache-node
+  serviceName: cache-headless
+  template:
+    metadata:
+      labels:
+        app: cache-node
+    spec:
+      containers:
+      - env:
+        - name: CACHE_NODE_ID
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: CACHE_TRANSFER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              key: token
+              name: cache-transfer
+        image: dcsk8-cache:migration-v1
+        imagePullPolicy: Never
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - python
+              - /app/wait_for_drain.py
+        name: cache
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          periodSeconds: 2
+          tcpSocket:
+            port: http
+      terminationGracePeriodSeconds: 300
+---
+apiVersion: cache.dcsk8.io/v1alpha1
+kind: CacheCluster
+metadata:
+  name: cache
+  namespace: dcsk8-phase4
+spec: {}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cache
+  namespace: dcsk8-phase4
+spec:
+  scaleTargetRef:
+    apiVersion: cache.dcsk8.io/v1alpha1
+    kind: CacheCluster
+    name: cache
+  minReplicas: 3
+  maxReplicas: 8
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: AverageValue
+        averageValue: 60m
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+      - {type: Pods, value: 1, periodSeconds: 30}
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+      - {type: Pods, value: 1, periodSeconds: 60}

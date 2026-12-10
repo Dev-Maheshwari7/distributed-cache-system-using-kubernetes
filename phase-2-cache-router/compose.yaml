@@ -1,0 +1,20 @@
+x-cache-node: &cache-node
+  image: dcsk8-phase1-cache:local
+  pull_policy: never
+
+services:
+  cache-a: *cache-node
+  cache-b: *cache-node
+  cache-c: *cache-node
+
+  router:
+    build: .
+    environment:
+      CACHE_NODES: >-
+        {"A":"http://cache-a:8000","B":"http://cache-b:8000","C":"http://cache-c:8000"}
+    ports:
+      - "127.0.0.1:${ROUTER_PORT:-8000}:8000"
+    depends_on:
+      - cache-a
+      - cache-b
+      - cache-c

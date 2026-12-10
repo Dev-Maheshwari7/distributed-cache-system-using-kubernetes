@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ring Cache · Cluster console</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><header><div class="brand"><span class="logo" aria-hidden="true">◉</span> Ring Cache</div><span id="mode">Connecting…</span></header>
+<main><h1>Cluster console</h1><section class="stats" aria-label="Cluster totals">
+<div><span>Active nodes</span><strong id="nodes">—</strong></div><div><span>Cached keys</span><strong id="keys">—</strong></div><div><span>Key migrations</span><strong id="moved">—</strong></div></section>
+<div class="workspace"><section class="panel"><h2>Key operations</h2><form id="form">
+<label for="key">Key</label><input id="key" placeholder="e.g. user:42" required maxlength="128" autocomplete="off">
+<label for="value">Value</label><textarea id="value" rows="4" placeholder="Enter a value to store"></textarea>
+<div class="actions"><button class="primary" value="put">Put</button><button value="get">Get</button><button value="delete">Delete</button></div></form>
+<output id="result" aria-live="polite">Ready for a request.</output></section>
+<section class="panel"><div class="heading"><h2>Cache nodes</h2><span id="capacity"></span></div>
+<div class="actions"><button id="add" disabled>+ Add node</button><button id="remove" disabled>− Remove last</button></div>
+<p id="status" role="status"></p><div id="distribution"></div></section></div></main></body></html>
