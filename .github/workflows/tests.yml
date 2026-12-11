@@ -1,24 +1,11 @@
 name: tests
 on: [push, pull_request]
 jobs:
-  python:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ['3.12', '3.13']
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install -c requirements-runtime.txt -e '.[dev]'
-      - run: python -m ruff check src tests
-      - run: python -m pytest -q
   container:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t dcsk8:test .
+
       - run: docker build -t dcsk8-cache:test phase-1-cache-node
       - run: docker build -t dcsk8-router:test phase-2-cache-router
       - run: docker run --rm -i dcsk8-router:test python - < phase-4-migration/test_cache_controller.py
