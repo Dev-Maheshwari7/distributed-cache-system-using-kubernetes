@@ -39,8 +39,19 @@ class Controller:
         count = scale.spec.replicas
         actual = scale.status.replicas or 0
         state = self.http.get("/internal/placement").raise_for_status().json()
+        pairs = state.get("pairs", {})
+        selector = "app=cache-node"
+        if "pairs" in state:
+            primaries = sorted(pair["primary"] for pair in pairs.values())
+            selector = "statefulset.kubernetes.io/pod-name in (" + ",".join(primaries or ["unavailable"]) + ")"
+            # The cache StatefulSet is the durable count. Repair a partial resize on every pass.
+            replicas = self.apps.read_namespaced_stateful_set_scale("replica", self.namespace, _request_timeout=10)
+            if replicas.spec.replicas != count:
+                self.apps.patch_namespaced_stateful_set_scale(
+                    "replica", self.namespace, {"metadata": {"resourceVersion": replicas.metadata.resource_version},
+                                                "spec": {"replicas": count}}, _request_timeout=10)
         phase = self.step(desired, count, actual, state, scale)
-        status = {"replicas": actual, "selector": "app=cache-node", "phase": phase,
+        status = {"replicas": actual, "selector": selector, "phase": phase,
                   "observedGeneration": obj["metadata"]["generation"]}
         if status != obj.get("status"):
             self.custom.patch_namespaced_custom_object_status(
@@ -52,6 +63,8 @@ class Controller:
         expected = {f"cache-{i}" for i in range(count)}
         if state["failed"]:
             return "MigrationFailed"
+        if "pairs" in state and any(not state["pairs"].get(n, {}).get("synced") for n in expected):
+            return "Replicating"
         if actual != count or set(state["observed"]) != expected or state["moving"]:
             return "Reconciling"
         last = f"cache-{count-1}"
@@ -61,6 +74,8 @@ class Controller:
                                          "spec": {"replicas": size}}, _request_timeout=10)
 
         if state["draining"]:
+            if last not in state["draining"]:
+                return "Reconciling"
             if state["draining"] == [last] and desired >= count:
                 self.http.post(f"/internal/resume/{last}").raise_for_status()
                 return "Reconciling"

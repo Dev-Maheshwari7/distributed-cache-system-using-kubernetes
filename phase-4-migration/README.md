@@ -1,28 +1,25 @@
-# Automatically scaled cache
+# Replicated cache
 
-Clients send GET and PUT requests to the router. Kubernetes Metrics Server measures CPU usage on each cache pod. The HorizontalPodAutoscaler (HPA) uses those measurements to set the desired pod count on a CacheCluster resource. The controller in the router pod compares that number with the actual StatefulSet and moves one pod at a time.
+Each logical node has two pods. For example, `cache-0` and `replica-0` share the hash-ring identity `cache-0`. Either member can be primary. Clients use the router. See `GET /internal/placement` for each pair's primary, standby, epoch and initial synchronization status.
 
-## What happens when the count changes
-
-- **Adding a pod.** The controller increases the StatefulSet by one. The router discovers the ready endpoint and copies the ranges whose owner changed. The controller waits for placement to settle before the next change.
-- **Removing a pod.** The controller checks space using the cache pods’ own entry and capacity gauges. It asks the router to drain the highest ordinal and only reduces the StatefulSet after the router confirms the handoff. The space check is conservative. Every survivor must have enough free slots to accept all entries from the departing pod.
-- **Changing direction.** If the HPA raises the target during a drain, an in-progress transfer finishes before the controller reactivates the node. The placement checkpoint allows the router to resume an interrupted handoff.
-- **Monitoring.** Prometheus continues to collect request, hit, miss and latency metrics. CPU includes both client work and internal work such as moving keys.
-
-The default HPA targets **60 millicores per cache pod** averaged across the pods, with a minimum of three and maximum of eight. This absolute target works without changing the running cache pods’ CPU requests. Scale-up has a 30-second stabilization window and scale-down has a five-minute window. Tune the target using representative traffic and measured latency. The manifest leaves both desired replica fields under their respective controllers’ ownership.
+- **Writes.** The primary queues each change before acknowledging the client. One background task sends ordered batches, including LRU evictions. A new standby or a backlog beyond 2,048 operations triggers a full in-memory snapshot. Reads go to the primary. Access order can differ after promotion.
+- **Failover.** The router's pair controller probes both processes and renews one Kubernetes Lease per logical node. Each process has a unique boot ID. Primary permission expires after 10 seconds and the Lease lasts 16 seconds. Keep cluster clocks synchronized. After expiry, the controller can promote a standby that received a snapshot for the current epoch. Requests to that pair can fail during the transition. The replacement rejoins as standby.
+- **Limits.** Async replication can lose recent acknowledged updates. A synchronized standby can still have pending updates. Losing both copies loses the pair's data. Scheduling prefers separate workers, which requires multiple workers. The single router and Kubernetes API are required for renewing grants.
+- **Scaling.** The HPA targets 60 millicores averaged over the current primaries, with 3–8 logical nodes (6–16 cache pods). The scaling controller grows or shrinks the two StatefulSets one pair at a time. Each destination confirms replication before migration retires a source copy. Scale-in waits for a drain and checks that each survivor has room for the departing entries.
+- **Monitoring.** Prometheus collects `cache_primary`, `cache_replica_synced` and `cache_replication_lag` alongside cache statistics.
 
 ## Run on the local kind cluster
 
 These commands assume PowerShell 7 and the existing kind cluster `dcsk8-phase3`. Build both images for a fresh installation.
 
 ```powershell
-docker build -t dcsk8-cache:migration-v1 phase-1-cache-node
-docker build -t dcsk8-router:hpa-v2 phase-2-cache-router
-./.local/kind.exe load docker-image dcsk8-cache:migration-v1 dcsk8-router:hpa-v2 --name dcsk8-phase3
+docker build -t dcsk8-cache:pairs-v1 phase-1-cache-node
+docker build -t dcsk8-router:pairs-v1 phase-2-cache-router
+./.local/kind.exe load docker-image dcsk8-cache:pairs-v1 dcsk8-router:pairs-v1 --name dcsk8-phase3
 $k = @('--kubeconfig', '.local/dcsk8-phase3.kubeconfig', '--context', 'kind-dcsk8-phase3')
 ```
 
-For a fresh installation, create the namespace and shared transfer secret once. The installed Phase 4 cluster already has both.
+For a fresh installation, create the namespace and shared transfer secret once. Use a fresh namespace when upgrading an unreplicated deployment. Applying the new pod template directly restarts the old in-memory cache. For the isolated local deployment, substitute `dcsk8-pairs` for `dcsk8-phase4` throughout the workload manifest and commands.
 
 ```powershell
 kubectl @k create namespace dcsk8-phase4
@@ -46,9 +43,9 @@ kubectl @k -n dcsk8-phase4 port-forward svc/router 8080:8000
 
 ## Ownership and verification
 
-Application traffic must go through the router. It checkpoints each hash-range batch before retiring the source copy. A moving batch briefly queues affected requests. SQLite stores routing progress and transfer sequence numbers. Values live in cache pod RAM, so an unexpected owner crash can lose its keys. Use a single router replica with the Recreate strategy for this coordinator.
+Application traffic must go through the router. It checkpoints each hash-range batch before retiring the source copy. A moving batch briefly queues affected requests. SQLite stores routing progress and transfer sequence numbers. Both copies live in RAM. Use a single router replica with the Recreate strategy for this coordinator.
 
-For the repeatable live test, use an isolated deployment with HPA min/max 3/4, average CPU target 18m and scale-up/down stabilization windows of 0/10 seconds. The test requires the idle CPU average to be below the target and sustained load to exceed it. Wait for three settled owners, then run:
+For the repeatable live test, use an isolated deployment with HPA min/max 3/4, average CPU target 28m and scale-up/down stabilization windows of 0/30 seconds. The test requires the idle CPU average to be below the target and sustained load to exceed it. Wait for three settled owners, then run:
 
 ```powershell
 Get-Content -Raw phase-4-migration/verify_autoscaling.py |
@@ -57,3 +54,11 @@ Get-Content -Raw phase-4-migration/verify_autoscaling.py |
 
 The test generates reads until the controller adds a pod, updates a moved key on the fourth owner through the router, stops generating cache traffic, and checks the updated value after automatic drain and removal. Restore your normal settings after the test.
 
+## Check failover
+
+In the isolated three-pair deployment, run the command below. Once the script confirms a standby copy, delete the printed primary in another terminal using `kubectl --kubeconfig .local/dcsk8-phase3.kubeconfig -n dcsk8-pairs delete pod <printed-name>`. The script checks promotion, reads the original value through the router, writes a new value and checks the replacement standby.
+
+```powershell
+Get-Content -Raw phase-4-migration/verify_failover.py |
+    kubectl @k -n dcsk8-pairs exec -i deployment/router -c router -- python -
+```

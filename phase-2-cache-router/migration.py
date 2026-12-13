@@ -52,6 +52,7 @@ class Migration:
         update_ring(self.old, {}, self.state["active"])
         update_ring(self.new, {}, self.state["target"] or self.state["active"])
         self.observed = None
+        self.epochs = {}
         self.changed = asyncio.Event()
         self.blocked = None
         self.unblocked = asyncio.Event()
@@ -75,10 +76,11 @@ class Migration:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO placement VALUES (1, ?)", (json.dumps(self.state),))
 
-    def discover(self, origins):
+    def discover(self, origins, present=None):
         self.observed = {node: str(url) for node, url in origins.items()}
         draining = self.state["draining"]
-        released = [n for n in draining if n not in origins and self.drained(n)]
+        present = origins if present is None else present
+        released = [n for n in draining if n not in present and self.drained(n)]
         if released:
             self.state["draining"] = [n for n in draining if n not in released]
             self.save()
@@ -89,7 +91,7 @@ class Migration:
         self.changed.set()
 
     @asynccontextmanager
-    async def route(self, key):
+    async def route(self, key, *, include_owner=False):
         token = self.old._hash(f"key:{key}")
         bucket = token >> 248
         while self.blocked == bucket and self.old.owner_token(token) != self.new.owner_token(token):
@@ -98,20 +100,26 @@ class Migration:
             raise HTTPException(503, "Membership is initializing")
         moved = self.state["target"] is not None and bucket < self.state["cursor"]
         owner = (self.new if moved else self.old).owner_token(token)
+        if owner not in self.observed:
+            raise HTTPException(503, "Waiting for primary failover")
         address = self.state["target" if moved else "active"][owner]
         done = asyncio.get_running_loop().create_future()
         pending = self.inflight[bucket]
         pending.add(done)
         try:
-            yield httpx.URL(address)
+            origin = httpx.URL(address)
+            yield (owner, origin) if include_owner else origin
         finally:
             pending.remove(done)
             done.set_result(None)
 
     async def rpc(self, client, node, address, action, bucket, spans, values=None):
+        if node not in self.observed:
+            raise httpx.RequestError("Waiting for primary failover")
         response = await client.post(
             f"{address.rstrip('/')}/internal/transfer/{action}",
-            headers={"Authorization": f"Bearer {self.secret}", "X-Cache-Node": node},
+            headers={"Authorization": f"Bearer {self.secret}", "X-Cache-Node": node,
+                     "X-Cache-Epoch": self.epochs.get(node, "")},
             json={"bucket": bucket, "ranges": spans, "values": values or {},
                   "serial": self.next_serial() if action == "replace" else 0},
             timeout=30,
@@ -126,6 +134,8 @@ class Migration:
             return
         desired = {n: url for n, url in self.observed.items() if n not in s["draining"]}
         if s["target"] is None:
+            if active.keys() - self.observed.keys():
+                return
             if not active and desired:
                 update_ring(self.old, {}, desired)
                 update_ring(self.new, {}, desired)

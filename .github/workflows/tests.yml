@@ -11,3 +11,4 @@ jobs:
       - run: docker run --rm -i dcsk8-router:test python - < phase-4-migration/test_cache_controller.py
       - run: docker run --rm -i dcsk8-router:test python - < phase-4-migration/test_handoff.py
       - run: docker run --rm -i dcsk8-cache:test python - < phase-4-migration/test_transfer.py
+      - run: docker run --rm -i dcsk8-cache:test python - < phase-4-migration/test_replication.py

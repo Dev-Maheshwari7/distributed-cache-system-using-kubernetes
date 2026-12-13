@@ -56,7 +56,21 @@ class LruCache:
         self._push_front(entry)
         return entry.value
 
-    def put(self, key: str, value: str) -> None:
+    def snapshot(self):
+        values = {}
+        entry = self._least_recent
+        while entry:
+            values[entry.key] = entry.value
+            entry = entry.previous
+        return values
+
+    def restore(self, values):
+        for key in list(self._entries):
+            self.remove(key)
+        for key, value in values.items():
+            self.put(key, value)
+
+    def put(self, key: str, value: str) -> str | None:
         entry = self._entries.get(key)
         if entry is None:
             entry = _Entry(key, value)
@@ -73,6 +87,7 @@ class LruCache:
             assert oldest is not None
             self.remove(oldest.key)
             self.evictions += 1
+            return oldest.key
 
     def _unlink(self, entry: _Entry) -> None:
         if entry.previous is None:

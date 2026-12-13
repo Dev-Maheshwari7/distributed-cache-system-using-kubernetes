@@ -52,8 +52,11 @@ rules:
   verbs: [patch]
 - apiGroups: [apps]
   resources: [statefulsets/scale]
-  resourceNames: [cache]
+  resourceNames: [cache, replica]
   verbs: [get, patch]
+- apiGroups: [coordination.k8s.io]
+  resources: [leases]
+  verbs: [get, create, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -97,12 +100,16 @@ data:
               own_namespace: true
             selectors:
               - role: pod
-                label: app in (cache-node,cache-router)
+                label: app in (cache-node,cache-replica,cache-router)
         relabel_configs:
           - source_labels: [__meta_kubernetes_pod_container_port_name, __meta_kubernetes_pod_phase]
             regex: http;Running
             action: keep
           - source_labels: [__meta_kubernetes_pod_label_app]
+            target_label: job
+          - source_labels: [job]
+            regex: cache-replica
+            replacement: cache-node
             target_label: job
           - source_labels: [__meta_kubernetes_pod_name]
             target_label: pod
@@ -125,7 +132,7 @@ spec:
     port: 8000
     targetPort: http
   selector:
-    app: cache-node
+    cache-pair: member
 ---
 apiVersion: v1
 kind: Service
@@ -250,6 +257,7 @@ spec:
     spec:
       containers:
       - env:
+        - {name: CACHE_PAIRED, value: "1"}
         - name: CACHE_PLACEMENT_DB
           value: /placement/state.db
         - name: CACHE_TRANSFER_TOKEN
@@ -259,7 +267,7 @@ spec:
               name: cache-transfer
         - name: CACHE_DISCOVERY_SERVICE
           value: cache-headless
-        image: dcsk8-router:hpa-v2
+        image: dcsk8-router:pairs-v1
         imagePullPolicy: Never
         name: router
         ports:
@@ -274,7 +282,7 @@ spec:
         - mountPath: /placement
           name: placement
       - name: controller
-        image: dcsk8-router:hpa-v2
+        image: dcsk8-router:pairs-v1
         imagePullPolicy: Never
         command: ["python", "controller.py"]
         resources:
@@ -303,9 +311,21 @@ spec:
     metadata:
       labels:
         app: cache-node
+        cache-pair: member
     spec:
+      automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              matchLabelKeys: [apps.kubernetes.io/pod-index]
+              labelSelector:
+                matchLabels: {cache-pair: member}
       containers:
       - env:
+        - {name: CACHE_PAIRED, value: "1"}
         - name: CACHE_NODE_ID
           valueFrom:
             fieldRef:
@@ -316,14 +336,60 @@ spec:
             secretKeyRef:
               key: token
               name: cache-transfer
-        image: dcsk8-cache:migration-v1
+        image: dcsk8-cache:pairs-v1
         imagePullPolicy: Never
-        lifecycle:
-          preStop:
-            exec:
-              command:
-              - python
-              - /app/wait_for_drain.py
+        name: cache
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          periodSeconds: 2
+          tcpSocket:
+            port: http
+      terminationGracePeriodSeconds: 300
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: replica
+  namespace: dcsk8-phase4
+spec:
+  # The controller owns spec.replicas via the scale subresource.
+  selector:
+    matchLabels:
+      app: cache-replica
+  serviceName: cache-headless
+  template:
+    metadata:
+      labels:
+        app: cache-replica
+        cache-pair: member
+    spec:
+      automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              matchLabelKeys: [apps.kubernetes.io/pod-index]
+              labelSelector:
+                matchLabels: {cache-pair: member}
+      containers:
+      - env:
+        - {name: CACHE_PAIRED, value: "1"}
+        - name: CACHE_NODE_ID
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        - name: CACHE_TRANSFER_TOKEN
+          valueFrom:
+            secretKeyRef:
+              key: token
+              name: cache-transfer
+        image: dcsk8-cache:pairs-v1
+        imagePullPolicy: Never
         name: cache
         ports:
         - containerPort: 8000

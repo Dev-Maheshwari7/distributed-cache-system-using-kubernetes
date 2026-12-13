@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY controller.py discovery.py hash_ring.py migration.py router.py ./
+COPY controller.py discovery.py hash_ring.py migration.py router.py pairs.py ./
 
 USER 10001
 EXPOSE 8000

@@ -13,7 +13,7 @@ async def wait_settled(client, count):
             state = (await client.get("/internal/placement")).raise_for_status().json()
             if (len(state["active"]) == count and len(state["observed"]) == count
                     and not state["moving"] and not state["draining"]):
-                return
+                return state
             await asyncio.sleep(1)
 
 
@@ -33,15 +33,22 @@ async def verify():
                 for response in await asyncio.gather(*(client.get(path) for _ in range(12))):
                     assert response.raise_for_status().json()["value"] == "before-scale"
                 await asyncio.sleep(0.005)
-            await settled
+            state = await settled
         finally:
             settled.cancel()
             await asyncio.gather(settled, return_exceptions=True)
-        assert (await client.get("http://cache-3.cache-headless:8000" + path)).json()["value"] == "before-scale"
+        pair = state["pairs"]["cache-3"]
+        for pod in (pair["primary"], pair["replica"]):
+            assert (await client.get(f"http://{pod}.cache-headless:8000" + path)).json()["value"] == "before-scale"
         (await client.put(path, json={"value": "written-on-fourth"})).raise_for_status()
         print("Load added the fourth pod; the old value migrated there. Updated the value.", flush=True)
-        await wait_settled(client, 3)
+        remaining = await wait_settled(client, 3)
         assert (await client.get(path)).raise_for_status().json()["value"] == "written-on-fourth"
+        three = ConsistentHashRing()
+        for node in remaining["active"]:
+            three.add_node(node)
+        replica = remaining["pairs"][three.owner(key)]["replica"]
+        assert (await client.get(f"http://{replica}.cache-headless:8000" + path)).json()["value"] == "written-on-fourth"
         print("Idle load drained and removed the fourth pod; the acknowledged update survived.", flush=True)
 
 

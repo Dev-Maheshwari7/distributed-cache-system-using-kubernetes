@@ -1,13 +1,27 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 
 from controller import Controller
+from pairs import choose_primary
 
 
 class AutoscalingTests(unittest.TestCase):
+    def test_promotion_requires_expiry_and_a_synced_copy(self):
+        now = datetime.now(timezone.utc)
+        lease = SimpleNamespace(spec=SimpleNamespace(
+            holder_identity="old", lease_transitions=4, renew_time=now, lease_duration_seconds=16))
+        members = {"cache": dict(boot="replacement", epoch=0, synced=False),
+                   "replica": dict(boot="standby", epoch=4, synced=True)}
+        self.assertIsNone(choose_primary(lease, members, now))
+        later = now + timedelta(seconds=17)
+        self.assertEqual(choose_primary(lease, members, later), ("replica", 5))
+        members["replica"]["synced"] = False
+        self.assertIsNone(choose_primary(lease, members, later))
+
     def setUp(self):
         self.custom = Mock()
         self.obj = {"spec": {"replicas": 3}, "metadata": {"generation": 1, "resourceVersion": "50"}}

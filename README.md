@@ -1,6 +1,6 @@
 # Distributed cache on Kubernetes
 
-A Python cache with consistent hashing, a request router, automatic pod discovery, CPU-based autoscaling and key migration.
+A Python cache with consistent hashing, a request router, dedicated asynchronous replicas, automatic failover, pod discovery, CPU-based autoscaling and key migration.
 
 | Folder | Contents |
 |---|---|

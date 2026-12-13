@@ -13,6 +13,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 from discovery import watch_service
 from hash_ring import ConsistentHashRing
 from migration import Migration
+from pairs import Pairs
 
 
 log = logging.getLogger("uvicorn.error")
@@ -44,6 +45,7 @@ def create_app() -> FastAPI:
     service = os.environ.get("CACHE_DISCOVERY_SERVICE")
     path = os.environ.get("CACHE_PLACEMENT_DB")
     migration = Migration(path, os.environ["CACHE_TRANSFER_TOKEN"]) if path else None
+    pairs = Pairs(migration) if os.getenv("CACHE_PAIRED") else None
     ring = ConsistentHashRing()
     origins: dict[str, httpx.URL] = {}
 
@@ -71,15 +73,17 @@ def create_app() -> FastAPI:
             if not service:
                 yield
                 return
-            watch = asyncio.create_task(watch_service(service, publish))
-            handoff = asyncio.create_task(migration.run(client)) if migration else None
+            tasks = [asyncio.create_task(watch_service(service, pairs.discover if pairs else publish))]
+            if migration:
+                tasks.append(asyncio.create_task(migration.run(client)))
+            if pairs:
+                tasks.append(asyncio.create_task(pairs.run(client)))
             try:
                 yield
             finally:
-                watch.cancel()
-                if handoff:
-                    handoff.cancel()
-                await asyncio.gather(watch, *([handoff] if handoff else []), return_exceptions=True)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 if migration:
                     migration.db.close()
 
@@ -110,6 +114,7 @@ def create_app() -> FastAPI:
         if not migration:
             raise HTTPException(404)
         return {"active": sorted(migration.state["active"]), "moving": migration.state["target"] is not None,
+                "pairs": pairs.status if pairs else {},
                 "observed": migration.observed or {}, "draining": migration.state["draining"],
                 "cursor": migration.state["cursor"], "failed": migration.failed}
 
@@ -153,19 +158,24 @@ def create_app() -> FastAPI:
     async def forward(key: str, request: Request) -> Response:
         content = await request.body() if request.method == "PUT" else None
         if migration:
-            async with migration.route(key) as origin:
-                return await proxy(origin, key, request, content)
+            async with migration.route(key, include_owner=True) as (owner, origin):
+                return await proxy(origin, key, request, content, owner)
         if not origins:
             raise HTTPException(503, "No ready cache nodes")
         return await proxy(origins[ring.owner(key)], key, request, content)
 
-    async def proxy(origin, key, request, content):
+    async def proxy(origin, key, request, content, node=None):
         segment = quote(key, safe="")
         if key in (".", ".."):
             segment = segment.replace(".", "%2E")
         upstream_url = origin.copy_with(raw_path=f"/cache/{segment}".encode("ascii"))
 
         headers = {}
+        if pairs:
+            if node not in migration.epochs:
+                raise HTTPException(503, "Waiting for primary")
+            headers["Authorization"] = "Bearer " + migration.secret
+            headers["X-Cache-Epoch"] = migration.epochs[node]
         if "content-type" in request.headers:
             headers["content-type"] = request.headers["content-type"]
 

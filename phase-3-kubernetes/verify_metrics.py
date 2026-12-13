@@ -1,4 +1,4 @@
-"""Run inside the router container in an idle, three-node acceptance cluster."""
+"""Run inside the router container in an idle, three-pair acceptance cluster."""
 
 import time
 from uuid import uuid4
@@ -29,10 +29,12 @@ def verify(client):
     def targets_ready():
         targets = query(client, 'up{job=~"cache-node|cache-router"} == 1')
         cache_pods = {t["metric"]["pod"] for t in targets if t["metric"]["job"] == "cache-node"}
-        return cache_pods == {"cache-0", "cache-1", "cache-2"} and len(targets) == 4
+        return cache_pods == {f"{side}-{i}" for side in ("cache", "replica") for i in range(3)} and len(targets) == 7
 
-    wait_until(targets_ready, "Expected three healthy cache targets and one healthy router")
-    assert len(query(client, 'process_resident_memory_bytes{job="cache-node"} > 0')) == 3
+    wait_until(targets_ready, "Expected three pairs and one healthy router")
+    assert len(query(client, 'process_resident_memory_bytes{job="cache-node"} > 0')) == 6
+    wait_until(lambda: total(client, "cache_primary") == total(client, "cache_replica_synced") == 3,
+               "Expected three primaries and three synchronized replicas")
     expected = {
         "cache_hits_total": 10,
         "cache_misses_total": 5,
@@ -53,7 +55,7 @@ def verify(client):
     wait_until(counts_match, "Scraped request, hit or miss counts differed from the workload")
     for job in ("cache-node", "cache-router"):
         assert total(client, f'http_request_duration_seconds_count{{job="{job}"}}') >= 16
-    print("Four healthy targets. RSS and latency available. Observed 16 requests at each layer, 10 hits and 5 misses.")
+    print("Seven healthy targets. Three pairs, 16 requests at each layer, 10 hits and 5 misses.")
 
 
 if __name__ == "__main__":

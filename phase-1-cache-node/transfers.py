@@ -15,18 +15,21 @@ class Batch(BaseModel):
     serial: int = 0
 
 
-def install_transfers(app, cache):
+def install_transfers(app, cache, replica=None):
     secret = os.environ.get("CACHE_TRANSFER_TOKEN")
-    identity = os.environ.get("CACHE_NODE_ID")
+    identity = replica.logical if replica else os.environ.get("CACHE_NODE_ID")
     last_serial = 0
 
     @app.post("/internal/transfer/{action}", include_in_schema=False)
-    async def transfer(action: str, batch: Batch, authorization: str = Header(""), x_cache_node: str = Header("")):
+    async def transfer(action: str, batch: Batch, authorization: str = Header(""),
+                       x_cache_node: str = Header(""), x_cache_epoch: str = Header("")):
         nonlocal last_serial
         if not secret or not hmac.compare_digest(authorization.encode(), f"Bearer {secret}".encode()):
             raise HTTPException(403)
         if x_cache_node != identity:
             raise HTTPException(409, "Cache node identity changed")
+        if replica:
+            replica.check_primary(x_cache_epoch)
         if not 0 <= batch.bucket < 256 or not batch.ranges:
             raise HTTPException(422, "Invalid transfer bounds")
         intervals = sorted(batch.ranges)
@@ -51,4 +54,10 @@ def install_transfers(app, cache):
         for key, value in batch.values.items():
             cache.put(key, value)
         last_serial = batch.serial
+        if replica:
+            changes = dict.fromkeys(keys - batch.values.keys())
+            changes.update(batch.values)
+            if changes:
+                replica.record(changes)
+            await replica.replicated()
         return {"count": len(batch.values)}
